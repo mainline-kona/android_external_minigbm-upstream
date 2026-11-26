@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <xf86drm.h>
 
 #include "drv_helpers.h"
@@ -327,7 +328,7 @@ static bool msm_use_cached(uint64_t use_flags)
 }
 
 #if defined(__aarch64__)
-static int msm_cache_op(struct mapping *mapping)
+static void msm_cache_op_range(void *base, size_t length)
 {
 	uint64_t ctr, line;
 	uintptr_t addr, end;
@@ -335,27 +336,78 @@ static int msm_cache_op(struct mapping *mapping)
 	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	line = 4ull << ((ctr >> 16) & 0xf);
 
-	addr = (uintptr_t)mapping->vma->addr & ~(uintptr_t)(line - 1);
-	end = (uintptr_t)mapping->vma->addr + mapping->vma->length;
+	addr = (uintptr_t)base & ~(uintptr_t)(line - 1);
+	end = (uintptr_t)base + length;
 
 	/* Clean and invalidate to the point of coherency. */
 	__asm__ volatile("dsb ish" ::: "memory");
 	for (; addr < end; addr += line)
 		__asm__ volatile("dc civac, %0" ::"r"(addr) : "memory");
 	__asm__ volatile("dsb ish" ::: "memory");
+}
+
+static int msm_cache_op(struct mapping *mapping)
+{
+	msm_cache_op_range(mapping->vma->addr, mapping->vma->length);
 	return 0;
+}
+
+/*
+ * Newly allocated MSM_BO_CACHED shmem pages are zeroed on the CPU, leaving
+ * dirty cache lines that can overwrite subsequent non-coherent GPU writes via
+ * cache eviction or a later dc civac. Clean and invalidate once at creation so
+ * no dirty zero lines remain even on kernels whose get_pages() skips
+ * sync_for_device() for MSM_BO_CACHED.
+ */
+static void msm_clean_new_cached_bo(struct bo *bo)
+{
+	struct drm_msm_gem_info info = { 0 };
+	void *addr;
+
+	info.handle = bo->handle.u32;
+	if (drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_INFO, &info))
+		return;
+
+	addr = mmap(0, bo->meta.total_size, PROT_READ | PROT_WRITE, MAP_SHARED, bo->drv->fd,
+		    info.offset);
+	if (addr == MAP_FAILED)
+		return;
+
+	msm_cache_op_range(addr, bo->meta.total_size);
+	munmap(addr, bo->meta.total_size);
 }
 #else
 static int msm_cache_op(struct mapping *mapping)
 {
 	return 0;
 }
+
+static void msm_clean_new_cached_bo(struct bo *bo)
+{
+}
 #endif
+
+static void msm_wait_gpu_idle(struct bo *bo, uint32_t map_flags)
+{
+	struct drm_msm_gem_cpu_prep req = { 0 };
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return;
+
+	req.handle = bo->handle.u32;
+	req.op = (map_flags & BO_MAP_WRITE) ? MSM_PREP_WRITE : MSM_PREP_READ;
+	req.timeout.tv_sec = ts.tv_sec + 3;
+	req.timeout.tv_nsec = ts.tv_nsec;
+
+	drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_CPU_PREP, &req);
+}
 
 static int msm_bo_invalidate(struct bo *bo, struct mapping *mapping)
 {
 	if (!msm_use_cached(bo->meta.use_flags))
 		return 0;
+	msm_wait_gpu_idle(bo, mapping->vma->map_flags);
 	return msm_cache_op(mapping);
 }
 
@@ -386,6 +438,9 @@ static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t he
 	}
 
 	bo->handle.u32 = req.handle;
+
+	if (bo->meta.cached)
+		msm_clean_new_cached_bo(bo);
 
 	bo->meta.format_modifier = modifier;
 	return 0;
